@@ -2,3 +2,12 @@ node_modules/
 examples/webgpu-smoke/main.wasm
 examples/webgpu-smoke/wasm_exec.js
 *.test
+/tmp/
+.eos-index/
+**/__pycache__/
+
+# Private working notes
+.claude/
+docs/blog-outlines/
+docs/plans/
+docs/superpowers/

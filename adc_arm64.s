@@ -1,0 +1,106 @@
+#include "textflag.h"
+
+// func adcAccumulateBlock32NEON(dst *[32]uint32, codes *byte, luts *byte, pairSteps int)
+//
+// Evaluates 32 corpus vectors per step on ARM64 NEON using VTBL nibble lookups,
+// accumulating in uint16x8 chunks of <= 120 steps and widening into eight
+// uint32x4 accumulators (V4..V11) written to dst[0..31].
+TEXT ·adcAccumulateBlock32NEON(SB), NOSPLIT, $0-32
+	MOVD dst+0(FP), R0
+	MOVD codes+8(FP), R1
+	MOVD luts+16(FP), R2
+	MOVD pairSteps+24(FP), R3
+
+	VEOR V4.B16, V4.B16, V4.B16
+	VEOR V5.B16, V5.B16, V5.B16
+	VEOR V6.B16, V6.B16, V6.B16
+	VEOR V7.B16, V7.B16, V7.B16
+	VEOR V8.B16, V8.B16, V8.B16
+	VEOR V9.B16, V9.B16, V9.B16
+	VEOR V10.B16, V10.B16, V10.B16
+	VEOR V11.B16, V11.B16, V11.B16
+
+	CMP $0, R3
+	BLE neon_done
+
+	MOVD $0x0f0f0f0f0f0f0f0f, R9
+	VMOV R9, V31.D[0]
+	VMOV R9, V31.D[1]
+
+neon_chunk:
+	MOVD R3, R4
+	CMP $120, R4
+	BLE neon_chunk_ready
+	MOVD $120, R4
+
+neon_chunk_ready:
+	SUB R4, R3, R3
+	VEOR V0.B16, V0.B16, V0.B16
+	VEOR V1.B16, V1.B16, V1.B16
+	VEOR V2.B16, V2.B16, V2.B16
+	VEOR V3.B16, V3.B16, V3.B16
+
+neon_step:
+	VLD1.P 32(R1), [V16.B16, V17.B16]
+	VLD1.P 32(R2), [V18.B16, V19.B16]
+
+	VAND V31.B16, V16.B16, V20.B16
+	VAND V31.B16, V17.B16, V21.B16
+	VUSHR $4, V16.B16, V22.B16
+	VUSHR $4, V17.B16, V23.B16
+
+	VTBL V20.B16, [V18.B16], V20.B16
+	VTBL V21.B16, [V18.B16], V21.B16
+	VTBL V22.B16, [V19.B16], V22.B16
+	VTBL V23.B16, [V19.B16], V23.B16
+
+	VUSHLL $0, V20.B8, V24.H8
+	VUSHLL2 $0, V20.B16, V25.H8
+	VADD V24.H8, V0.H8, V0.H8
+	VADD V25.H8, V1.H8, V1.H8
+
+	VUSHLL $0, V21.B8, V24.H8
+	VUSHLL2 $0, V21.B16, V25.H8
+	VADD V24.H8, V2.H8, V2.H8
+	VADD V25.H8, V3.H8, V3.H8
+
+	VUSHLL $0, V22.B8, V24.H8
+	VUSHLL2 $0, V22.B16, V25.H8
+	VADD V24.H8, V0.H8, V0.H8
+	VADD V25.H8, V1.H8, V1.H8
+
+	VUSHLL $0, V23.B8, V24.H8
+	VUSHLL2 $0, V23.B16, V25.H8
+	VADD V24.H8, V2.H8, V2.H8
+	VADD V25.H8, V3.H8, V3.H8
+
+	SUB $1, R4, R4
+	CBNZ R4, neon_step
+
+	VUSHLL $0, V0.H4, V24.S4
+	VUSHLL2 $0, V0.H8, V25.S4
+	VADD V24.S4, V4.S4, V4.S4
+	VADD V25.S4, V5.S4, V5.S4
+
+	VUSHLL $0, V1.H4, V24.S4
+	VUSHLL2 $0, V1.H8, V25.S4
+	VADD V24.S4, V6.S4, V6.S4
+	VADD V25.S4, V7.S4, V7.S4
+
+	VUSHLL $0, V2.H4, V24.S4
+	VUSHLL2 $0, V2.H8, V25.S4
+	VADD V24.S4, V8.S4, V8.S4
+	VADD V25.S4, V9.S4, V9.S4
+
+	VUSHLL $0, V3.H4, V24.S4
+	VUSHLL2 $0, V3.H8, V25.S4
+	VADD V24.S4, V10.S4, V10.S4
+	VADD V25.S4, V11.S4, V11.S4
+
+	CMP $0, R3
+	BGT neon_chunk
+
+neon_done:
+	VST1.P [V4.S4, V5.S4, V6.S4, V7.S4], 64(R0)
+	VST1 [V8.S4, V9.S4, V10.S4, V11.S4], (R0)
+	RET

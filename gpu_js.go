@@ -17,7 +17,9 @@ struct Params {
 	sign_bytes: u32,
 	top_k: u32,
 	qjl_scale: f32,
-	_pad1: vec3<f32>,
+	dim: u32,
+	mse_bit_width: u32,
+	_pad1: u32,
 };
 
 @group(0) @binding(0) var<storage, read> mse_words: array<u32>;
@@ -46,9 +48,36 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 	let sign_base = row * params.sign_bytes;
 
 	var mse_score: f32 = 0.0;
-	for (var i: u32 = 0u; i < params.mse_bytes; i = i + 1u) {
-		let packed = load_byte(&mse_words, mse_base + i);
-		mse_score = mse_score + mse_lut[i * 256u + packed];
+	if (params.mse_bit_width == 3u) {
+		let full_groups = params.dim >> 3u;
+		for (var g: u32 = 0u; g < full_groups; g = g + 1u) {
+			let off = mse_base + g * 3u;
+			let w = load_byte(&mse_words, off) | (load_byte(&mse_words, off + 1u) << 8u) | (load_byte(&mse_words, off + 2u) << 16u);
+			let pair_base = g * 256u;
+			mse_score = mse_score + mse_lut[pair_base + (w & 63u)];
+			mse_score = mse_score + mse_lut[pair_base + 64u + ((w >> 6u) & 63u)];
+			mse_score = mse_score + mse_lut[pair_base + 128u + ((w >> 12u) & 63u)];
+			mse_score = mse_score + mse_lut[pair_base + 192u + ((w >> 18u) & 63u)];
+		}
+		let rem = params.dim & 7u;
+		if (rem > 0u) {
+			let off = mse_base + full_groups * 3u;
+			let rem_bytes = params.mse_bytes - full_groups * 3u;
+			var w: u32 = 0u;
+			for (var b: u32 = 0u; b < rem_bytes; b = b + 1u) {
+				w = w | (load_byte(&mse_words, off + b) << (b * 8u));
+			}
+			let rem_pairs = (rem + 1u) >> 1u;
+			let pair_base = full_groups * 256u;
+			for (var p: u32 = 0u; p < rem_pairs; p = p + 1u) {
+				mse_score = mse_score + mse_lut[pair_base + p * 64u + ((w >> (p * 6u)) & 63u)];
+			}
+		}
+	} else {
+		for (var i: u32 = 0u; i < params.mse_bytes; i = i + 1u) {
+			let packed = load_byte(&mse_words, mse_base + i);
+			mse_score = mse_score + mse_lut[i * 256u + packed];
+		}
 	}
 
 	var sign_sum: f32 = 0.0;
@@ -160,7 +189,8 @@ struct Params {
 	top_k: u32,
 	query_count: u32,
 	qjl_scale: f32,
-	_pad1: vec2<f32>,
+	dim: u32,
+	mse_bit_width: u32,
 };
 
 @group(0) @binding(0) var<storage, read> mse_words: array<u32>;
@@ -188,13 +218,42 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 	let mse_base = row * params.mse_bytes;
 	let sign_base = row * params.sign_bytes;
-	let query_mse_base = query * params.mse_bytes * 256u;
 	let query_sign_base = query * params.sign_bytes * 256u;
 
 	var mse_score: f32 = 0.0;
-	for (var i: u32 = 0u; i < params.mse_bytes; i = i + 1u) {
-		let packed = load_byte(&mse_words, mse_base + i);
-		mse_score = mse_score + query_mse_lut[query_mse_base + i * 256u + packed];
+	if (params.mse_bit_width == 3u) {
+		let pair_count = (params.dim + 1u) >> 1u;
+		let query_mse_base = query * pair_count * 64u;
+		let full_groups = params.dim >> 3u;
+		for (var g: u32 = 0u; g < full_groups; g = g + 1u) {
+			let off = mse_base + g * 3u;
+			let w = load_byte(&mse_words, off) | (load_byte(&mse_words, off + 1u) << 8u) | (load_byte(&mse_words, off + 2u) << 16u);
+			let pair_base = query_mse_base + g * 256u;
+			mse_score = mse_score + query_mse_lut[pair_base + (w & 63u)];
+			mse_score = mse_score + query_mse_lut[pair_base + 64u + ((w >> 6u) & 63u)];
+			mse_score = mse_score + query_mse_lut[pair_base + 128u + ((w >> 12u) & 63u)];
+			mse_score = mse_score + query_mse_lut[pair_base + 192u + ((w >> 18u) & 63u)];
+		}
+		let rem = params.dim & 7u;
+		if (rem > 0u) {
+			let off = mse_base + full_groups * 3u;
+			let rem_bytes = params.mse_bytes - full_groups * 3u;
+			var w: u32 = 0u;
+			for (var b: u32 = 0u; b < rem_bytes; b = b + 1u) {
+				w = w | (load_byte(&mse_words, off + b) << (b * 8u));
+			}
+			let rem_pairs = (rem + 1u) >> 1u;
+			let pair_base = query_mse_base + full_groups * 256u;
+			for (var p: u32 = 0u; p < rem_pairs; p = p + 1u) {
+				mse_score = mse_score + query_mse_lut[pair_base + p * 64u + ((w >> (p * 6u)) & 63u)];
+			}
+		}
+	} else {
+		let query_mse_base = query * params.mse_bytes * 256u;
+		for (var i: u32 = 0u; i < params.mse_bytes; i = i + 1u) {
+			let packed = load_byte(&mse_words, mse_base + i);
+			mse_score = mse_score + query_mse_lut[query_mse_base + i * 256u + packed];
+		}
 	}
 
 	var sign_sum: f32 = 0.0;
@@ -1042,6 +1101,8 @@ func (s *GPUPreparedScorer) singleParamsBytes(topK int) []byte {
 	binary.LittleEndian.PutUint32(buf[8:12], uint32(s.signBytes))
 	binary.LittleEndian.PutUint32(buf[12:16], uint32(topK))
 	binary.LittleEndian.PutUint32(buf[16:20], math.Float32bits(s.qjlScale))
+	binary.LittleEndian.PutUint32(buf[20:24], uint32(s.dim))
+	binary.LittleEndian.PutUint32(buf[24:28], uint32(s.mseBitWidth))
 	return buf
 }
 
@@ -1053,6 +1114,8 @@ func (s *GPUPreparedScorer) batchParamsBytes(topK, queryCount int) []byte {
 	binary.LittleEndian.PutUint32(buf[12:16], uint32(topK))
 	binary.LittleEndian.PutUint32(buf[16:20], uint32(queryCount))
 	binary.LittleEndian.PutUint32(buf[20:24], math.Float32bits(s.qjlScale))
+	binary.LittleEndian.PutUint32(buf[24:28], uint32(s.dim))
+	binary.LittleEndian.PutUint32(buf[28:32], uint32(s.mseBitWidth))
 	return buf
 }
 

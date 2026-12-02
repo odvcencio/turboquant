@@ -11,6 +11,7 @@ const (
 	rotationKindDense         rotationKind = iota + 1 // 1
 	rotationKindHadamard                              // 2, legacy single round
 	rotationKindHadamardMulti                         // 3, round count in header
+	rotationKindHadamardSRHT                          // 4, multi-round Hadamard + SRHT QJL
 )
 
 // DefaultHadamardRounds is the number of randomized Walsh-Hadamard rounds
@@ -257,12 +258,39 @@ func (r rotationState) matrix() []float32 {
 }
 
 func fwhtNormalizedInPlace(values []float32) {
-	if len(values) == 1 {
+	n := len(values)
+	if n == 1 {
 		return
 	}
-	for step := 1; step < len(values); step <<= 1 {
+	startStep := 1
+	if n >= 8 {
+		// Fuse butterfly stages step=1, 2, 4 in registers while preserving the
+		// exact IEEE-754 operation order of sequential stage loops.
+		for i := 0; i < n; i += 8 {
+			x0, x1 := values[i]+values[i+1], values[i]-values[i+1]
+			x2, x3 := values[i+2]+values[i+3], values[i+2]-values[i+3]
+			x4, x5 := values[i+4]+values[i+5], values[i+4]-values[i+5]
+			x6, x7 := values[i+6]+values[i+7], values[i+6]-values[i+7]
+
+			y0, y2 := x0+x2, x0-x2
+			y1, y3 := x1+x3, x1-x3
+			y4, y6 := x4+x6, x4-x6
+			y5, y7 := x5+x7, x5-x7
+
+			values[i] = y0 + y4
+			values[i+4] = y0 - y4
+			values[i+1] = y1 + y5
+			values[i+5] = y1 - y5
+			values[i+2] = y2 + y6
+			values[i+6] = y2 - y6
+			values[i+3] = y3 + y7
+			values[i+7] = y3 - y7
+		}
+		startStep = 8
+	}
+	for step := startStep; step < n; step <<= 1 {
 		jump := step << 1
-		for i := 0; i < len(values); i += jump {
+		for i := 0; i < n; i += jump {
 			for j := i; j < i+step; j++ {
 				a := values[j]
 				b := values[j+step]
@@ -271,7 +299,7 @@ func fwhtNormalizedInPlace(values []float32) {
 			}
 		}
 	}
-	scale := float32(1.0 / math.Sqrt(float64(len(values))))
+	scale := float32(1.0 / math.Sqrt(float64(n)))
 	for i := range values {
 		values[i] *= scale
 	}

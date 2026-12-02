@@ -27,6 +27,34 @@ func packIndices(dst []byte, indices []int, bitWidth int) {
 		for i, idx := range indices {
 			dst[i/4] |= byte(idx&3) << uint((i%4)*2)
 		}
+	case 3:
+		fullGroups := len(indices) / 8
+		for g := 0; g < fullGroups; g++ {
+			base := g * 8
+			w := uint32(indices[base]&7) |
+				(uint32(indices[base+1]&7) << 3) |
+				(uint32(indices[base+2]&7) << 6) |
+				(uint32(indices[base+3]&7) << 9) |
+				(uint32(indices[base+4]&7) << 12) |
+				(uint32(indices[base+5]&7) << 15) |
+				(uint32(indices[base+6]&7) << 18) |
+				(uint32(indices[base+7]&7) << 21)
+			off := g * 3
+			dst[off] = byte(w)
+			dst[off+1] = byte(w >> 8)
+			dst[off+2] = byte(w >> 16)
+		}
+		if rem := len(indices) - fullGroups*8; rem > 0 {
+			var w uint32
+			base := fullGroups * 8
+			for r := 0; r < rem; r++ {
+				w |= uint32(indices[base+r]&7) << uint(r*3)
+			}
+			off := fullGroups * 3
+			for b := 0; off+b < len(dst); b++ {
+				dst[off+b] = byte(w >> uint(b*8))
+			}
+		}
 	case 4:
 		for i, idx := range indices {
 			dst[i/2] |= byte(idx&15) << uint((i%2)*4)
@@ -60,6 +88,32 @@ func unpackIndices(indices []int, src []byte, count, bitWidth int) {
 	case 2:
 		for i := 0; i < count; i++ {
 			indices[i] = int((src[i/4] >> uint((i%4)*2)) & 3)
+		}
+	case 3:
+		fullGroups := count / 8
+		for g := 0; g < fullGroups; g++ {
+			off := g * 3
+			w := uint32(src[off]) | (uint32(src[off+1]) << 8) | (uint32(src[off+2]) << 16)
+			base := g * 8
+			indices[base] = int(w & 7)
+			indices[base+1] = int((w >> 3) & 7)
+			indices[base+2] = int((w >> 6) & 7)
+			indices[base+3] = int((w >> 9) & 7)
+			indices[base+4] = int((w >> 12) & 7)
+			indices[base+5] = int((w >> 15) & 7)
+			indices[base+6] = int((w >> 18) & 7)
+			indices[base+7] = int((w >> 21) & 7)
+		}
+		if rem := count - fullGroups*8; rem > 0 {
+			var w uint32
+			off := fullGroups * 3
+			for b := 0; off+b < len(src); b++ {
+				w |= uint32(src[off+b]) << uint(b*8)
+			}
+			base := fullGroups * 8
+			for r := 0; r < rem; r++ {
+				indices[base+r] = int((w >> uint(r*3)) & 7)
+			}
 		}
 	case 4:
 		for i := 0; i < count; i++ {

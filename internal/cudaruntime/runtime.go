@@ -60,6 +60,8 @@ static const char *tq_cuda_kernel =
 "    const float* query_sign,\n"
 "    float* scores,\n"
 "    unsigned int count,\n"
+"    unsigned int dim,\n"
+"    unsigned int mse_bit_width,\n"
 "    unsigned int mse_bytes,\n"
 "    unsigned int sign_bytes,\n"
 "    unsigned int query_count,\n"
@@ -71,12 +73,41 @@ static const char *tq_cuda_kernel =
 "  }\n"
 "  unsigned int mse_base = row * mse_bytes;\n"
 "  unsigned int sign_base = row * sign_bytes;\n"
-"  unsigned int query_mse_base = query * mse_bytes * 256u;\n"
 "  unsigned int query_sign_base = query * sign_bytes * 256u;\n"
 "  float mse_score = 0.0f;\n"
-"  for (unsigned int i = 0; i < mse_bytes; ++i) {\n"
-"    unsigned int packed = (unsigned int)mse[mse_base + i];\n"
-"    mse_score += query_mse[query_mse_base + i * 256u + packed];\n"
+"  if (mse_bit_width == 3u) {\n"
+"    unsigned int pair_count = (dim + 1u) >> 1;\n"
+"    unsigned int query_mse_base = query * pair_count * 64u;\n"
+"    unsigned int full_groups = dim >> 3;\n"
+"    for (unsigned int g = 0u; g < full_groups; ++g) {\n"
+"      unsigned int off = mse_base + g * 3u;\n"
+"      unsigned int w = ((unsigned int)mse[off]) | (((unsigned int)mse[off + 1u]) << 8u) | (((unsigned int)mse[off + 2u]) << 16u);\n"
+"      unsigned int pair_base = query_mse_base + g * 256u;\n"
+"      mse_score += query_mse[pair_base + (w & 63u)];\n"
+"      mse_score += query_mse[pair_base + 64u + ((w >> 6u) & 63u)];\n"
+"      mse_score += query_mse[pair_base + 128u + ((w >> 12u) & 63u)];\n"
+"      mse_score += query_mse[pair_base + 192u + ((w >> 18u) & 63u)];\n"
+"    }\n"
+"    unsigned int rem = dim & 7u;\n"
+"    if (rem > 0u) {\n"
+"      unsigned int off = mse_base + full_groups * 3u;\n"
+"      unsigned int rem_bytes = mse_bytes - full_groups * 3u;\n"
+"      unsigned int w = 0u;\n"
+"      for (unsigned int b = 0u; b < rem_bytes; ++b) {\n"
+"        w |= ((unsigned int)mse[off + b]) << (b * 8u);\n"
+"      }\n"
+"      unsigned int rem_pairs = (rem + 1u) >> 1;\n"
+"      unsigned int pair_base = query_mse_base + full_groups * 256u;\n"
+"      for (unsigned int p = 0u; p < rem_pairs; ++p) {\n"
+"        mse_score += query_mse[pair_base + p * 64u + ((w >> (p * 6u)) & 63u)];\n"
+"      }\n"
+"    }\n"
+"  } else {\n"
+"    unsigned int query_mse_base = query * mse_bytes * 256u;\n"
+"    for (unsigned int i = 0; i < mse_bytes; ++i) {\n"
+"      unsigned int packed = (unsigned int)mse[mse_base + i];\n"
+"      mse_score += query_mse[query_mse_base + i * 256u + packed];\n"
+"    }\n"
 "  }\n"
 "  float sign_sum = 0.0f;\n"
 "  for (unsigned int i = 0; i < sign_bytes; ++i) {\n"
@@ -511,6 +542,8 @@ static int tq_cuda_launch_score(
 	CUdeviceptr query_sign,
 	CUdeviceptr scores,
 	unsigned int count,
+	unsigned int dim,
+	unsigned int mse_bit_width,
 	unsigned int mse_bytes,
 	unsigned int sign_bytes,
 	unsigned int query_count,
@@ -528,6 +561,8 @@ static int tq_cuda_launch_score(
 		&query_sign,
 		&scores,
 		&count,
+		&dim,
+		&mse_bit_width,
 		&mse_bytes,
 		&sign_bytes,
 		&query_count,
@@ -560,6 +595,8 @@ static int tq_cuda_launch_score_to_host(
 	CUdeviceptr scores,
 	void *host_scores,
 	unsigned int count,
+	unsigned int dim,
+	unsigned int mse_bit_width,
 	unsigned int mse_bytes,
 	unsigned int sign_bytes,
 	unsigned int query_count,
@@ -577,6 +614,8 @@ static int tq_cuda_launch_score_to_host(
 		&query_sign,
 		&scores,
 		&count,
+		&dim,
+		&mse_bit_width,
 		&mse_bytes,
 		&sign_bytes,
 		&query_count,
@@ -1084,7 +1123,7 @@ func (r *Runtime) DtoHUint32(dst []uint32, src DevicePtr) error {
 	return nil
 }
 
-func (r *Runtime) LaunchScore(mse, signs, resNorms, norms, queryMSE, querySign, scores DevicePtr, count, mseBytes, signBytes, queryCount int, qjlScale float32) error {
+func (r *Runtime) LaunchScore(mse, signs, resNorms, norms, queryMSE, querySign, scores DevicePtr, count, dim, mseBitWidth, mseBytes, signBytes, queryCount int, qjlScale float32) error {
 	var cerr *C.char
 	if C.tq_cuda_launch_score(
 		&r.rt,
@@ -1096,6 +1135,8 @@ func (r *Runtime) LaunchScore(mse, signs, resNorms, norms, queryMSE, querySign, 
 		C.CUdeviceptr(querySign),
 		C.CUdeviceptr(scores),
 		C.uint(count),
+		C.uint(dim),
+		C.uint(mseBitWidth),
 		C.uint(mseBytes),
 		C.uint(signBytes),
 		C.uint(queryCount),
@@ -1108,7 +1149,7 @@ func (r *Runtime) LaunchScore(mse, signs, resNorms, norms, queryMSE, querySign, 
 	return nil
 }
 
-func (r *Runtime) LaunchScoreToHost(dst []float32, mse, signs, resNorms, norms, queryMSE, querySign, scores DevicePtr, count, mseBytes, signBytes, queryCount int, qjlScale float32) error {
+func (r *Runtime) LaunchScoreToHost(dst []float32, mse, signs, resNorms, norms, queryMSE, querySign, scores DevicePtr, count, dim, mseBitWidth, mseBytes, signBytes, queryCount int, qjlScale float32) error {
 	if len(dst) == 0 {
 		return nil
 	}
@@ -1124,6 +1165,8 @@ func (r *Runtime) LaunchScoreToHost(dst []float32, mse, signs, resNorms, norms, 
 		C.CUdeviceptr(scores),
 		unsafe.Pointer(&dst[0]),
 		C.uint(count),
+		C.uint(dim),
+		C.uint(mseBitWidth),
 		C.uint(mseBytes),
 		C.uint(signBytes),
 		C.uint(queryCount),

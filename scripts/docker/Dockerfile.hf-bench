@@ -1,0 +1,18 @@
+FROM pytorch/pytorch:2.8.0-cuda12.8-cudnn9-runtime
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends bash build-essential ca-certificates git time \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN pip install --no-cache-dir \
+    'transformers>=5.5.0' \
+    'bitsandbytes>=0.49' \
+    'autoawq>=0.2' \
+    'datasets>=4.0' \
+    accelerate \
+    safetensors \
+    sentencepiece
+
+ENV PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True,max_split_size_mb:512
+
+WORKDIR /workspace

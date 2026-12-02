@@ -108,7 +108,7 @@ func decodeRotationHeader(data []byte) (rounds int, err error) {
 		return 0, nil
 	case rotationKindHadamard:
 		return 1, nil
-	case rotationKindHadamardMulti:
+	case rotationKindHadamardMulti, rotationKindHadamardSRHT:
 		if len(data) < serializeHeaderSizeV3 {
 			return 0, fmt.Errorf("turboquant: serialized data too short for multi-round header (%d bytes)", len(data))
 		}
@@ -134,6 +134,15 @@ func MarshalIPQuantizer(q *IPQuantizer) ([]byte, error) {
 	}
 	if err := validateIPBitWidth(q.bitWidth); err != nil {
 		return nil, err
+	}
+	if q.srht != nil {
+		buf := make([]byte, serializeHeaderSizeV3)
+		binary.LittleEndian.PutUint64(buf[0:8], uint64(q.dim))
+		binary.LittleEndian.PutUint64(buf[8:16], uint64(q.bitWidth))
+		binary.LittleEndian.PutUint64(buf[16:24], uint64(q.seed))
+		buf[24] = byte(rotationKindHadamardSRHT)
+		buf[25] = byte(q.srht.rounds)
+		return buf, nil
 	}
 	rotation := rotationState{kind: rotationKindHadamard}
 	if q.mse != nil {
@@ -163,6 +172,8 @@ func UnmarshalIPQuantizer(data []byte) (*IPQuantizer, error) {
 		return NewIPDenseWithSeed(dim, bitWidth, seed), nil
 	case rotationKindHadamard, rotationKindHadamardMulti:
 		return NewIPHadamardRoundsWithSeed(dim, bitWidth, rounds, seed), nil
+	case rotationKindHadamardSRHT:
+		return NewIPSRHTRoundsWithSeed(dim, bitWidth, rounds, seed), nil
 	default:
 		return nil, fmt.Errorf("turboquant: unsupported rotation kind %d", data[24])
 	}
@@ -231,6 +242,14 @@ func MarshalPortableIPQuantizer(q *IPQuantizer) ([]byte, error) {
 		centroids = q.mse.cb.centroids
 		boundaries = q.mse.cb.boundaries
 	}
+	proj := q.proj
+	if q.srht != nil {
+		var mseRot *rotationState
+		if q.mse != nil {
+			mseRot = &q.mse.rotation
+		}
+		proj = q.srht.effectiveMatrix(mseRot)
+	}
 	return marshalPortableState(
 		portableTypeIP,
 		q.dim,
@@ -240,7 +259,7 @@ func MarshalPortableIPQuantizer(q *IPQuantizer) ([]byte, error) {
 		rotation,
 		centroids,
 		boundaries,
-		q.proj,
+		proj,
 	)
 }
 

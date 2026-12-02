@@ -234,6 +234,9 @@ func (q *Quantizer) innerProductPrepared(packed []byte, norm float32, rotY, lut 
 	}
 	wantLUT := preparedQueryMSELUTLen(q.dim, q.bitWidth)
 	if wantLUT != 0 && lutBitWidth == q.bitWidth && len(lut) == wantLUT {
+		if q.bitWidth == 3 {
+			return mseDotPrepared3Bit(packed, q.dim, lut) * norm
+		}
 		var dot float32
 		for i, packedByte := range packed {
 			dot += lut[i*256+int(packedByte)]
@@ -241,6 +244,33 @@ func (q *Quantizer) innerProductPrepared(packed []byte, norm float32, rotY, lut 
 		return dot * norm
 	}
 	return q.innerProductRotated(packed, norm, rotY)
+}
+
+func mseDotPrepared3Bit(packed []byte, dim int, lut []float32) float32 {
+	var dot float32
+	fullGroups := dim / 8
+	for g := 0; g < fullGroups; g++ {
+		off := g * 3
+		w := uint32(packed[off]) | (uint32(packed[off+1]) << 8) | (uint32(packed[off+2]) << 16)
+		pairBase := g * 256
+		dot += lut[pairBase+int(w&63)]
+		dot += lut[pairBase+64+int((w>>6)&63)]
+		dot += lut[pairBase+128+int((w>>12)&63)]
+		dot += lut[pairBase+192+int((w>>18)&63)]
+	}
+	if rem := dim - fullGroups*8; rem > 0 {
+		off := fullGroups * 3
+		var w uint32
+		for b := 0; off+b < len(packed); b++ {
+			w |= uint32(packed[off+b]) << uint(b*8)
+		}
+		remPairs := (rem + 1) / 2
+		pairBase := fullGroups * 4
+		for p := 0; p < remPairs; p++ {
+			dot += lut[(pairBase+p)*64+int((w>>uint(p*6))&63)]
+		}
+	}
+	return dot
 }
 
 func (q *Quantizer) innerProductRotatedBuf(packed []byte, norm float32, rotY []float32, indices []int) float32 {
@@ -322,6 +352,17 @@ func (q *Quantizer) buildPreparedDotLUT(dst, rotY []float32) {
 				buildPackedNibbleTable(&high, q.cb.centroids, rotY, highBase, highCount, q.bitWidth)
 			}
 			combineNibbleTables256(dst[byteIdx*256:(byteIdx+1)*256], &low, &high)
+		}
+	case 3:
+		pairCount := (q.dim + 1) / 2
+		for pairIdx := 0; pairIdx < pairCount; pairIdx++ {
+			base := pairIdx * 2
+			table := dst[pairIdx*64 : (pairIdx+1)*64]
+			if base+2 <= q.dim {
+				buildThreeBitPairTable2(table, q.cb.centroids, rotY[base], rotY[base+1])
+			} else {
+				buildThreeBitPairTable1(table, q.cb.centroids, rotY[base])
+			}
 		}
 	case 4:
 		for byteIdx := 0; byteIdx < len(dst)/256; byteIdx++ {
@@ -409,6 +450,31 @@ func buildTwoBitNibbleTable2(dst *[16]float32, centroids []float32, y0, y1 float
 func buildFourBitNibbleTable1(dst *[16]float32, centroids []float32, y float32) {
 	for value := 0; value < 16; value++ {
 		dst[value] = centroids[value] * y
+	}
+}
+
+func buildThreeBitPairTable2(dst []float32, centroids []float32, y0, y1 float32) {
+	var p0 [8]float32
+	var p1 [8]float32
+	for i := 0; i < 8; i++ {
+		p0[i] = centroids[i] * y0
+		p1[i] = centroids[i] * y1
+	}
+	for d1 := 0; d1 < 8; d1++ {
+		v1 := p1[d1]
+		row := d1 << 3
+		for d0 := 0; d0 < 8; d0++ {
+			dst[row|d0] = p0[d0] + v1
+		}
+	}
+}
+
+func buildThreeBitPairTable1(dst []float32, centroids []float32, y0 float32) {
+	for i := 0; i < 8; i++ {
+		dst[i] = centroids[i] * y0
+	}
+	for offset := 8; offset < 64; offset += 8 {
+		copy(dst[offset:offset+8], dst[:8])
 	}
 }
 

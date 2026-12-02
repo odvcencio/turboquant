@@ -243,7 +243,7 @@ func (s *GPUPreparedScorer) launchPreparedQueryLocked(pq PreparedQuery, scoreCou
 	if err := s.ensureScoreDeviceCapacity(scoreCount); err != nil {
 		return err
 	}
-	if err := s.runtime.LaunchScore(s.dMSE, s.dSigns, s.dResNorms, s.dNorms, s.dQueryMSE, s.dQuerySign, s.dScores, s.count, s.mseBytes, s.signBytes, 1, s.qjlScale); err != nil {
+	if err := s.runtime.LaunchScore(s.dMSE, s.dSigns, s.dResNorms, s.dNorms, s.dQueryMSE, s.dQuerySign, s.dScores, s.count, s.dim, s.mseBitWidth, s.mseBytes, s.signBytes, 1, s.qjlScale); err != nil {
 		return fmt.Errorf("turboquant: %w", err)
 	}
 	return nil
@@ -293,7 +293,7 @@ func (s *GPUPreparedScorer) ScorePreparedQueriesTopKToTrusted(indices []uint32, 
 		return err
 	}
 	host := s.ensureHostScoreCapacity(len(pqs) * s.count)
-	if err := s.runtime.LaunchScoreToHost(host, s.dMSE, s.dSigns, s.dResNorms, s.dNorms, s.dQueryMSE, s.dQuerySign, s.dScores, s.count, s.mseBytes, s.signBytes, len(pqs), s.qjlScale); err != nil {
+	if err := s.runtime.LaunchScoreToHost(host, s.dMSE, s.dSigns, s.dResNorms, s.dNorms, s.dQueryMSE, s.dQuerySign, s.dScores, s.count, s.dim, s.mseBitWidth, s.mseBytes, s.signBytes, len(pqs), s.qjlScale); err != nil {
 		return fmt.Errorf("turboquant: %w", err)
 	}
 	for queryIdx := range pqs {
@@ -463,7 +463,7 @@ func (s *GPUPreparedScorer) launchPreparedQueriesLocked(pqs []PreparedQuery, sco
 	if err := s.uploadPreparedQueriesLocked(pqs, scoreCount); err != nil {
 		return err
 	}
-	if err := s.runtime.LaunchScore(s.dMSE, s.dSigns, s.dResNorms, s.dNorms, s.dQueryMSE, s.dQuerySign, s.dScores, s.count, s.mseBytes, s.signBytes, len(pqs), s.qjlScale); err != nil {
+	if err := s.runtime.LaunchScore(s.dMSE, s.dSigns, s.dResNorms, s.dNorms, s.dQueryMSE, s.dQuerySign, s.dScores, s.count, s.dim, s.mseBitWidth, s.mseBytes, s.signBytes, len(pqs), s.qjlScale); err != nil {
 		return fmt.Errorf("turboquant: %w", err)
 	}
 	return nil
@@ -858,7 +858,7 @@ func (b *GPUPreparedQueryBatch) ScoreTopKTo(indices []uint32, scores []float32, 
 		return err
 	}
 	host := s.ensureHostScoreCapacity(b.count * s.count)
-	if err := s.runtime.LaunchScoreToHost(host, s.dMSE, s.dSigns, s.dResNorms, s.dNorms, b.dMSE, b.dSigns, s.dScores, s.count, s.mseBytes, s.signBytes, b.count, s.qjlScale); err != nil {
+	if err := s.runtime.LaunchScoreToHost(host, s.dMSE, s.dSigns, s.dResNorms, s.dNorms, b.dMSE, b.dSigns, s.dScores, s.count, s.dim, s.mseBitWidth, s.mseBytes, s.signBytes, b.count, s.qjlScale); err != nil {
 		return fmt.Errorf("turboquant: %w", err)
 	}
 	for queryIdx := 0; queryIdx < b.count; queryIdx++ {

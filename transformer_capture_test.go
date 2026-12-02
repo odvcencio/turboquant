@@ -177,7 +177,7 @@ func TestEvaluateTransformerLayerCaptureTryGPUFallsBackForUnsupportedPreparedMSE
 		},
 	}
 	result, err := EvaluateTransformerLayerCapture(capture, TransformerLayerEvalConfig{
-		KeyBits:   4,
+		KeyBits:   6,
 		ValueBits: 2,
 		TopK:      2,
 		Seed:      42,

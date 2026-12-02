@@ -18,6 +18,7 @@ type IPQuantizer struct {
 	mse      *Quantizer
 	proj     []float32 // d×d Gaussian matrix for QJL
 	proj8    []float32 // 8-row blocked projection for grouped QJL kernels
+	srht     *srhtQJL  // structured O(d log d) SRHT QJL when enabled
 	pool     sync.Pool
 }
 
@@ -60,6 +61,8 @@ type scoreBoundCache struct {
 
 type ipScratch struct {
 	residual []float32
+	qjlDots  []float32
+	work     []float32
 }
 
 // IPQuantizedSizes returns the byte lengths required for the MSE and sign
@@ -162,6 +165,116 @@ func NewIPHadamardRoundsWithSeed(dim, bitWidth, rounds int, seed int64) *IPQuant
 	return newIPQuantizer(dim, bitWidth, seed, mseQ)
 }
 
+// IPOption configures an IPQuantizer constructed via NewIPWithOptions.
+type IPOption func(*ipOptions)
+
+type ipOptions struct {
+	hasSeed  bool
+	seed     int64
+	rounds   int
+	useSRHT  bool
+	useDense bool
+}
+
+// WithIPSeed sets the deterministic RNG seed for NewIPWithOptions.
+func WithIPSeed(seed int64) IPOption {
+	return func(o *ipOptions) {
+		o.hasSeed = true
+		o.seed = seed
+	}
+}
+
+// WithSRHTQJL configures the QJL stage to use a structured O(d log d)
+// Walsh-Hadamard SRHT projection and rotated-space MSE residual instead of an
+// O(d^2) dense Gaussian matrix.
+func WithSRHTQJL() IPOption {
+	return func(o *ipOptions) {
+		o.useSRHT = true
+	}
+}
+
+// WithHadamardRounds sets the structured Walsh-Hadamard round count (1-8) for
+// NewIPWithOptions.
+func WithHadamardRounds(rounds int) IPOption {
+	return func(o *ipOptions) {
+		o.rounds = rounds
+	}
+}
+
+// NewIPWithOptions constructs an IPQuantizer with functional options.
+func NewIPWithOptions(dim, bitWidth int, opts ...IPOption) *IPQuantizer {
+	cfg := ipOptions{rounds: DefaultHadamardRounds}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	seed := cfg.seed
+	if !cfg.hasSeed {
+		var seedBytes [8]byte
+		_, _ = rand.Read(seedBytes[:])
+		seed = int64(binary.LittleEndian.Uint64(seedBytes[:]))
+	}
+	if cfg.useSRHT {
+		return NewIPSRHTRoundsWithSeed(dim, bitWidth, cfg.rounds, seed)
+	}
+	if cfg.useDense {
+		return NewIPDenseWithSeed(dim, bitWidth, seed)
+	}
+	return NewIPHadamardRoundsWithSeed(dim, bitWidth, cfg.rounds, seed)
+}
+
+// NewIPSRHT creates an inner-product-optimal quantizer whose MSE and QJL stages
+// both use structured O(d log d) Walsh-Hadamard transforms, eliminating the
+// O(d^2) dense QJL matrix and computing the MSE residual directly in rotated space.
+func NewIPSRHT(dim, bitWidth int) *IPQuantizer {
+	var seedBytes [8]byte
+	_, _ = rand.Read(seedBytes[:])
+	seed := int64(binary.LittleEndian.Uint64(seedBytes[:]))
+	return NewIPSRHTWithSeed(dim, bitWidth, seed)
+}
+
+// NewIPSRHTWithSeed creates a deterministic inner-product-optimal quantizer
+// backed by structured O(d log d) Walsh-Hadamard MSE and SRHT QJL transforms.
+func NewIPSRHTWithSeed(dim, bitWidth int, seed int64) *IPQuantizer {
+	return NewIPSRHTRoundsWithSeed(dim, bitWidth, DefaultHadamardRounds, seed)
+}
+
+// NewIPSRHTRoundsWithSeed creates a deterministic inner-product-optimal
+// quantizer backed by structured O(d log d) Walsh-Hadamard MSE and SRHT QJL
+// transforms with an explicit round count (1-8).
+func NewIPSRHTRoundsWithSeed(dim, bitWidth, rounds int, seed int64) *IPQuantizer {
+	panicOnInvalid("turboquant.NewIPSRHTRounds", validateDim(dim))
+	panicOnInvalid("turboquant.NewIPSRHTRounds", validateIPBitWidth(bitWidth))
+	panicOnInvalid("turboquant.NewIPSRHTRounds", validateRounds(rounds))
+	var mseQ *Quantizer
+	if bitWidth >= 2 {
+		mseQ = NewHadamardRoundsWithSeed(dim, bitWidth-1, rounds, seed)
+	}
+	qjlSeed := seed ^ 0x5DEECE66D
+	qjlRng := mrand.New(mrand.NewSource(qjlSeed))
+	srht := newSRHTQJL(dim, rounds, qjlRng)
+	return newIPQuantizerWithSRHT(dim, bitWidth, seed, mseQ, srht)
+}
+
+func newIPQuantizerWithSRHT(dim, bitWidth int, seed int64, mseQ *Quantizer, srht *srhtQJL) *IPQuantizer {
+	q := &IPQuantizer{
+		dim:      dim,
+		bitWidth: bitWidth,
+		seed:     seed,
+		mse:      mseQ,
+		srht:     srht,
+	}
+	q.pool.New = func() any {
+		return &ipScratch{
+			residual: make([]float32, dim),
+			qjlDots:  make([]float32, dim),
+			work:     make([]float32, dim),
+		}
+	}
+	return q
+}
+
 func newIPQuantizer(dim, bitWidth int, seed int64, mseQ *Quantizer) *IPQuantizer {
 	panicOnInvalid("turboquant.NewIP", validateDim(dim))
 	panicOnInvalid("turboquant.NewIP", validateIPBitWidth(bitWidth))
@@ -184,6 +297,8 @@ func newIPQuantizerWithProjection(dim, bitWidth int, seed int64, mseQ *Quantizer
 	q.pool.New = func() any {
 		return &ipScratch{
 			residual: make([]float32, dim),
+			qjlDots:  make([]float32, dim),
+			work:     make([]float32, dim),
 		}
 	}
 	return q
@@ -197,6 +312,14 @@ func (q *IPQuantizer) RotationKind() string {
 		return "none"
 	}
 	return q.mse.RotationKind()
+}
+
+// QJLKind returns the QJL projection family ("gaussian" or "srht").
+func (q *IPQuantizer) QJLKind() string {
+	if q.srht != nil {
+		return "srht"
+	}
+	return "gaussian"
 }
 
 // mseStageBits returns the MSE-stage bit width, or 0 when bitWidth == 1
@@ -240,6 +363,10 @@ func (q *IPQuantizer) QuantizeTo(dst *IPQuantized, vec []float32) {
 		for i := range vec {
 			buf.residual[i] = vec[i] * scale
 		}
+		if q.srht != nil {
+			dst.ResNorm = q.srht.projectSigns(dst.Signs, buf.residual, buf.work, buf.qjlDots)
+			return
+		}
 		dst.ResNorm = qjlProjectBlocked(dst.Signs, buf.residual, q.proj, q.proj8, q.dim)
 		return
 	}
@@ -249,6 +376,18 @@ func (q *IPQuantizer) QuantizeTo(dst *IPQuantized, vec []float32) {
 
 	mseNorm := q.mse.quantizeToBuf(dst.MSE, vec, mseBuf)
 	dst.Norm = mseNorm
+
+	if q.srht != nil {
+		// Rotated-space residual: mseBuf.rotated already holds R*(vec/norm) and
+		// mseBuf.indices holds the quantized codebook indices. Compute the unit-space
+		// residual directly in the rotated domain without unpacking or running R^-1.
+		for i := 0; i < q.dim; i++ {
+			buf.residual[i] = mseBuf.rotated[i] - q.mse.cb.centroidValue(mseBuf.indices[i])
+		}
+		dst.ResNorm = q.srht.projectSigns(dst.Signs, buf.residual, mseBuf.work, buf.qjlDots)
+		return
+	}
+
 	q.mse.dequantizeToBuf(buf.residual, dst.MSE, mseBuf)
 
 	scale := float32(1.0)
@@ -265,6 +404,30 @@ func (q *IPQuantizer) QuantizeTo(dst *IPQuantized, vec []float32) {
 // Dequantize reconstructs an approximate vector at the original input scale.
 func (q *IPQuantizer) Dequantize(qx IPQuantized) []float32 {
 	panicOnInvalid("(*IPQuantizer).Dequantize", ValidateIPQuantized(q.dim, q.bitWidth, qx))
+	if q.srht != nil {
+		recon := make([]float32, q.dim)
+		buf := q.pool.Get().(*ipScratch)
+		defer q.pool.Put(buf)
+		if q.mse == nil {
+			q.srht.dequantizeInto(recon, qx.Signs, qx.ResNorm, buf.work, buf.qjlDots)
+			for i := range recon {
+				recon[i] *= qx.Norm
+			}
+			return recon
+		}
+		mseBuf := q.mse.pool.Get().(*scratchBuf)
+		defer q.mse.pool.Put(mseBuf)
+		unpackIndices(mseBuf.indices, qx.MSE, q.dim, q.mse.bitWidth)
+		q.srht.dequantizeInto(buf.residual, qx.Signs, qx.ResNorm, mseBuf.work, buf.qjlDots)
+		for i := 0; i < q.dim; i++ {
+			mseBuf.rotated[i] = q.mse.cb.centroidValue(mseBuf.indices[i]) + buf.residual[i]
+		}
+		q.mse.rotation.applyInverse(recon, mseBuf.rotated, mseBuf.work)
+		for i := range recon {
+			recon[i] *= qx.Norm
+		}
+		return recon
+	}
 	mseRecon := make([]float32, q.dim)
 	if q.mse != nil {
 		mseRecon = q.mse.Dequantize(qx.MSE)
@@ -293,6 +456,20 @@ func (q *IPQuantizer) Dequantize(qx IPQuantized) []float32 {
 func (q *IPQuantizer) InnerProduct(qx IPQuantized, y []float32) float32 {
 	panicOnInvalid("(*IPQuantizer).InnerProduct", ValidateIPQuantized(q.dim, q.bitWidth, qx))
 	panicOnInvalid("(*IPQuantizer).InnerProduct", ValidateVector(q.dim, y))
+	if q.srht != nil {
+		buf := q.pool.Get().(*ipScratch)
+		defer q.pool.Put(buf)
+		if q.mse == nil {
+			qjlDot := q.srht.innerProduct(qx.Signs, qx.ResNorm, y, buf.work, buf.qjlDots)
+			return qx.Norm * qjlDot
+		}
+		mseBuf := q.mse.pool.Get().(*scratchBuf)
+		defer q.mse.pool.Put(mseBuf)
+		q.mse.rotation.apply(mseBuf.rotated, y, mseBuf.work)
+		mseDot := q.mse.innerProductRotatedBuf(qx.MSE, 1, mseBuf.rotated, mseBuf.indices)
+		qjlDot := q.srht.innerProduct(qx.Signs, qx.ResNorm, mseBuf.rotated, mseBuf.work, buf.qjlDots)
+		return qx.Norm * (mseDot + qjlDot)
+	}
 	var mseDot float32
 	if q.mse != nil {
 		mseDot = q.mse.InnerProduct(qx.MSE, 1, y)
@@ -408,6 +585,8 @@ func preparedQueryMSELUTLen(dim, bitWidth int) int {
 	switch bitWidth {
 	case 1, 2, 4, 8:
 		return PackedSize(dim, bitWidth) * 256
+	case 3:
+		return ((dim + 1) / 2) * 64
 	default:
 		return 0
 	}
@@ -451,8 +630,43 @@ func (q *IPQuantizer) PrepareQueryToTrusted(dst *PreparedQuery, y []float32) {
 	if dst.mseBitWidth != 0 && int(dst.mseBitWidth) != q.mseStageBits() {
 		panic("(*IPQuantizer).PrepareQueryToTrusted: turboquant: prepared query buffer bit width mismatch")
 	}
+	if dst.bound != nil {
+		*dst.bound = scoreBoundCache{}
+	}
 	signBytes := (q.dim + 7) / 8
 	fullBytes := q.dim / 8
+	if q.srht != nil {
+		ipBuf := q.pool.Get().(*ipScratch)
+		src := y
+		if q.mse != nil {
+			buf := q.mse.pool.Get().(*scratchBuf)
+			q.mse.rotation.apply(dst.rotY, y, buf.work)
+			q.mse.pool.Put(buf)
+			if len(dst.mseLUT) != 0 {
+				q.mse.buildPreparedDotLUT(dst.mseLUT, dst.rotY)
+			}
+			src = dst.rotY
+		} else {
+			clear(dst.rotY)
+		}
+		q.srht.projectQuery(ipBuf.qjlDots, src, ipBuf.work)
+		for byteIdx := 0; byteIdx < fullBytes; byteIdx++ {
+			base := byteIdx * 8
+			var dots [8]float32
+			copy(dots[:], ipBuf.qjlDots[base:base+8])
+			fillPreparedSignTable8(dst.signLUT[byteIdx*256:(byteIdx+1)*256], dots)
+		}
+		for byteIdx := fullBytes; byteIdx < signBytes; byteIdx++ {
+			base := byteIdx * 8
+			width := q.dim - base
+			if width <= 0 {
+				break
+			}
+			fillPreparedSignTable(dst.signLUT[byteIdx*256:(byteIdx+1)*256], ipBuf.qjlDots[base:base+width])
+		}
+		q.pool.Put(ipBuf)
+		return
+	}
 	for byteIdx := 0; byteIdx < fullBytes; byteIdx++ {
 		base := byteIdx * 8
 		var dots [8]float32
@@ -603,26 +817,31 @@ func (pq PreparedQuery) boundConstants() (a, b float32, prunable bool) {
 }
 
 func (pq PreparedQuery) computeBoundConstants() (a, b float32, prunable bool) {
-	a = sumPerByteMax(pq.signLUT)
+	a = sumPerTableMax(pq.signLUT, 256)
 	if len(pq.mseLUT) != 0 {
-		return a, sumPerByteMax(pq.mseLUT), true
+		stride := 256
+		if pq.mseBitWidth == 3 {
+			stride = 64
+		}
+		return a, sumPerTableMax(pq.mseLUT, stride), true
 	}
 	if pq.mseBitWidth == 0 {
 		// No MSE stage (b=1 pure QJL): the MSE upper component is exactly 0,
 		// so norm*scale*A is a valid bound on its own and pruning is safe.
 		return a, 0, true
 	}
-	// An MSE stage exists but has no per-byte LUT (stage widths 3/5/6/7):
+	// An MSE stage exists but has no LUT (stage widths 5/6/7):
 	// its contribution is not bounded here, so callers must not prune.
 	return a, 0, false
 }
 
-// sumPerByteMax returns Σ_b max_{v∈0..255} lut[b*256+v] over each 256-entry byte
-// table. The all-aligned (sign) / max-MSE pattern's value is exactly that per-byte max.
-func sumPerByteMax(lut []float32) float32 {
+// sumPerTableMax returns Σ_t max_{v∈0..stride-1} lut[t*stride+v] over each
+// fixed-stride sub-table (stride=256 per byte, or stride=64 per 6-bit pair for
+// 3-bit MSE).
+func sumPerTableMax(lut []float32, stride int) float32 {
 	var total float32
-	for base := 0; base+256 <= len(lut); base += 256 {
-		table := lut[base : base+256]
+	for base := 0; base+stride <= len(lut); base += stride {
+		table := lut[base : base+stride]
 		max := table[0]
 		for _, v := range table[1:] {
 			if v > max {
@@ -651,8 +870,12 @@ func (q *IPQuantizer) innerProductPreparedTrusted(qx IPQuantized, pq PreparedQue
 func (q *IPQuantizer) innerProductPreparedBatch1(dst []float32, qx IPQuantized, pq0 PreparedQuery, fastMSE bool) {
 	if fastMSE {
 		var score0 float32
-		for i, packedByte := range qx.MSE {
-			score0 += pq0.mseLUT[i*256+int(packedByte)]
+		if q.mseStageBits() == 3 {
+			score0 = mseDotPrepared3Bit(qx.MSE, q.dim, pq0.mseLUT)
+		} else {
+			for i, packedByte := range qx.MSE {
+				score0 += pq0.mseLUT[i*256+int(packedByte)]
+			}
 		}
 		scale := float32(math.Sqrt(math.Pi/2.0)) / float32(q.dim) * qx.ResNorm
 		for i, signByte := range qx.Signs {
@@ -667,10 +890,38 @@ func (q *IPQuantizer) innerProductPreparedBatch1(dst []float32, qx IPQuantized, 
 func (q *IPQuantizer) innerProductPreparedBatch2(dst []float32, qx IPQuantized, pq0, pq1 PreparedQuery, fastMSE bool) {
 	if fastMSE {
 		var score0, score1 float32
-		for i, packedByte := range qx.MSE {
-			offset := i*256 + int(packedByte)
-			score0 += pq0.mseLUT[offset]
-			score1 += pq1.mseLUT[offset]
+		if q.mseStageBits() == 3 {
+			fullGroups := q.dim / 8
+			for g := 0; g < fullGroups; g++ {
+				off := g * 3
+				w := uint32(qx.MSE[off]) | (uint32(qx.MSE[off+1]) << 8) | (uint32(qx.MSE[off+2]) << 16)
+				b0 := g*256 + int(w&63)
+				b1 := g*256 + 64 + int((w>>6)&63)
+				b2 := g*256 + 128 + int((w>>12)&63)
+				b3 := g*256 + 192 + int((w>>18)&63)
+				score0 += pq0.mseLUT[b0] + pq0.mseLUT[b1] + pq0.mseLUT[b2] + pq0.mseLUT[b3]
+				score1 += pq1.mseLUT[b0] + pq1.mseLUT[b1] + pq1.mseLUT[b2] + pq1.mseLUT[b3]
+			}
+			if rem := q.dim - fullGroups*8; rem > 0 {
+				off := fullGroups * 3
+				var w uint32
+				for b := 0; off+b < len(qx.MSE); b++ {
+					w |= uint32(qx.MSE[off+b]) << uint(b*8)
+				}
+				remPairs := (rem + 1) / 2
+				pairBase := fullGroups * 4
+				for p := 0; p < remPairs; p++ {
+					idx := (pairBase+p)*64 + int((w>>uint(p*6))&63)
+					score0 += pq0.mseLUT[idx]
+					score1 += pq1.mseLUT[idx]
+				}
+			}
+		} else {
+			for i, packedByte := range qx.MSE {
+				offset := i*256 + int(packedByte)
+				score0 += pq0.mseLUT[offset]
+				score1 += pq1.mseLUT[offset]
+			}
 		}
 		scale := float32(math.Sqrt(math.Pi/2.0)) / float32(q.dim) * qx.ResNorm
 		for i, signByte := range qx.Signs {
@@ -688,11 +939,41 @@ func (q *IPQuantizer) innerProductPreparedBatch2(dst []float32, qx IPQuantized, 
 func (q *IPQuantizer) innerProductPreparedBatch3(dst []float32, qx IPQuantized, pq0, pq1, pq2 PreparedQuery, fastMSE bool) {
 	if fastMSE {
 		var score0, score1, score2 float32
-		for i, packedByte := range qx.MSE {
-			offset := i*256 + int(packedByte)
-			score0 += pq0.mseLUT[offset]
-			score1 += pq1.mseLUT[offset]
-			score2 += pq2.mseLUT[offset]
+		if q.mseStageBits() == 3 {
+			fullGroups := q.dim / 8
+			for g := 0; g < fullGroups; g++ {
+				off := g * 3
+				w := uint32(qx.MSE[off]) | (uint32(qx.MSE[off+1]) << 8) | (uint32(qx.MSE[off+2]) << 16)
+				b0 := g*256 + int(w&63)
+				b1 := g*256 + 64 + int((w>>6)&63)
+				b2 := g*256 + 128 + int((w>>12)&63)
+				b3 := g*256 + 192 + int((w>>18)&63)
+				score0 += pq0.mseLUT[b0] + pq0.mseLUT[b1] + pq0.mseLUT[b2] + pq0.mseLUT[b3]
+				score1 += pq1.mseLUT[b0] + pq1.mseLUT[b1] + pq1.mseLUT[b2] + pq1.mseLUT[b3]
+				score2 += pq2.mseLUT[b0] + pq2.mseLUT[b1] + pq2.mseLUT[b2] + pq2.mseLUT[b3]
+			}
+			if rem := q.dim - fullGroups*8; rem > 0 {
+				off := fullGroups * 3
+				var w uint32
+				for b := 0; off+b < len(qx.MSE); b++ {
+					w |= uint32(qx.MSE[off+b]) << uint(b*8)
+				}
+				remPairs := (rem + 1) / 2
+				pairBase := fullGroups * 4
+				for p := 0; p < remPairs; p++ {
+					idx := (pairBase+p)*64 + int((w>>uint(p*6))&63)
+					score0 += pq0.mseLUT[idx]
+					score1 += pq1.mseLUT[idx]
+					score2 += pq2.mseLUT[idx]
+				}
+			}
+		} else {
+			for i, packedByte := range qx.MSE {
+				offset := i*256 + int(packedByte)
+				score0 += pq0.mseLUT[offset]
+				score1 += pq1.mseLUT[offset]
+				score2 += pq2.mseLUT[offset]
+			}
 		}
 		scale := float32(math.Sqrt(math.Pi/2.0)) / float32(q.dim) * qx.ResNorm
 		for i, signByte := range qx.Signs {
@@ -712,12 +993,44 @@ func (q *IPQuantizer) innerProductPreparedBatch3(dst []float32, qx IPQuantized, 
 func (q *IPQuantizer) innerProductPreparedBatch4(dst []float32, qx IPQuantized, pq0, pq1, pq2, pq3 PreparedQuery, fastMSE bool) {
 	if fastMSE {
 		var score0, score1, score2, score3 float32
-		for i, packedByte := range qx.MSE {
-			offset := i*256 + int(packedByte)
-			score0 += pq0.mseLUT[offset]
-			score1 += pq1.mseLUT[offset]
-			score2 += pq2.mseLUT[offset]
-			score3 += pq3.mseLUT[offset]
+		if q.mseStageBits() == 3 {
+			fullGroups := q.dim / 8
+			for g := 0; g < fullGroups; g++ {
+				off := g * 3
+				w := uint32(qx.MSE[off]) | (uint32(qx.MSE[off+1]) << 8) | (uint32(qx.MSE[off+2]) << 16)
+				b0 := g*256 + int(w&63)
+				b1 := g*256 + 64 + int((w>>6)&63)
+				b2 := g*256 + 128 + int((w>>12)&63)
+				b3 := g*256 + 192 + int((w>>18)&63)
+				score0 += pq0.mseLUT[b0] + pq0.mseLUT[b1] + pq0.mseLUT[b2] + pq0.mseLUT[b3]
+				score1 += pq1.mseLUT[b0] + pq1.mseLUT[b1] + pq1.mseLUT[b2] + pq1.mseLUT[b3]
+				score2 += pq2.mseLUT[b0] + pq2.mseLUT[b1] + pq2.mseLUT[b2] + pq2.mseLUT[b3]
+				score3 += pq3.mseLUT[b0] + pq3.mseLUT[b1] + pq3.mseLUT[b2] + pq3.mseLUT[b3]
+			}
+			if rem := q.dim - fullGroups*8; rem > 0 {
+				off := fullGroups * 3
+				var w uint32
+				for b := 0; off+b < len(qx.MSE); b++ {
+					w |= uint32(qx.MSE[off+b]) << uint(b*8)
+				}
+				remPairs := (rem + 1) / 2
+				pairBase := fullGroups * 4
+				for p := 0; p < remPairs; p++ {
+					idx := (pairBase+p)*64 + int((w>>uint(p*6))&63)
+					score0 += pq0.mseLUT[idx]
+					score1 += pq1.mseLUT[idx]
+					score2 += pq2.mseLUT[idx]
+					score3 += pq3.mseLUT[idx]
+				}
+			}
+		} else {
+			for i, packedByte := range qx.MSE {
+				offset := i*256 + int(packedByte)
+				score0 += pq0.mseLUT[offset]
+				score1 += pq1.mseLUT[offset]
+				score2 += pq2.mseLUT[offset]
+				score3 += pq3.mseLUT[offset]
+			}
 		}
 		scale := float32(math.Sqrt(math.Pi/2.0)) / float32(q.dim) * qx.ResNorm
 		for i, signByte := range qx.Signs {
@@ -738,10 +1051,41 @@ func (q *IPQuantizer) innerProductPreparedBatch4(dst []float32, qx IPQuantized, 
 
 func (q *IPQuantizer) innerProductPreparedBatchN(dst []float32, qx IPQuantized, pqs []PreparedQuery, fastMSE bool) {
 	if fastMSE {
-		for i, packedByte := range qx.MSE {
-			offset := i*256 + int(packedByte)
-			for j := range pqs {
-				dst[j] += pqs[j].mseLUT[offset]
+		if q.mseStageBits() == 3 {
+			fullGroups := q.dim / 8
+			for g := 0; g < fullGroups; g++ {
+				off := g * 3
+				w := uint32(qx.MSE[off]) | (uint32(qx.MSE[off+1]) << 8) | (uint32(qx.MSE[off+2]) << 16)
+				b0 := g*256 + int(w&63)
+				b1 := g*256 + 64 + int((w>>6)&63)
+				b2 := g*256 + 128 + int((w>>12)&63)
+				b3 := g*256 + 192 + int((w>>18)&63)
+				for j := range pqs {
+					lut := pqs[j].mseLUT
+					dst[j] += lut[b0] + lut[b1] + lut[b2] + lut[b3]
+				}
+			}
+			if rem := q.dim - fullGroups*8; rem > 0 {
+				off := fullGroups * 3
+				var w uint32
+				for b := 0; off+b < len(qx.MSE); b++ {
+					w |= uint32(qx.MSE[off+b]) << uint(b*8)
+				}
+				remPairs := (rem + 1) / 2
+				pairBase := fullGroups * 4
+				for p := 0; p < remPairs; p++ {
+					idx := (pairBase+p)*64 + int((w>>uint(p*6))&63)
+					for j := range pqs {
+						dst[j] += pqs[j].mseLUT[idx]
+					}
+				}
+			}
+		} else {
+			for i, packedByte := range qx.MSE {
+				offset := i*256 + int(packedByte)
+				for j := range pqs {
+					dst[j] += pqs[j].mseLUT[offset]
+				}
 			}
 		}
 		scale := float32(math.Sqrt(math.Pi/2.0)) / float32(q.dim) * qx.ResNorm

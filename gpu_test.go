@@ -61,8 +61,25 @@ func TestNewGPUPreparedScorerStub(t *testing.T) {
 	}
 }
 
-func TestNewGPUPreparedScorerRejectsUnsupportedMSEBitWidth(t *testing.T) {
+func TestNewGPUPreparedScorerSupports4BitIP(t *testing.T) {
 	q := NewIPHadamardWithSeed(16, 4, 42)
+	x := randomUnitVector(16, newTestRNG())
+	qx := q.Quantize(x)
+	scorer, err := q.NewGPUPreparedScorer([]IPQuantized{qx})
+	if err == nil {
+		if scorer == nil {
+			t.Fatal("expected non-nil scorer when GPU backend is available")
+		}
+		_ = scorer.Close()
+		return
+	}
+	if !errors.Is(err, ErrGPUBackendUnavailable) {
+		t.Fatalf("err = %v want nil or %v", err, ErrGPUBackendUnavailable)
+	}
+}
+
+func TestNewGPUPreparedScorerRejectsUnsupportedMSEBitWidth(t *testing.T) {
+	q := NewIPHadamardWithSeed(16, 6, 42)
 	x := randomUnitVector(16, newTestRNG())
 	qx := q.Quantize(x)
 	_, err := q.NewGPUPreparedScorer([]IPQuantized{qx})

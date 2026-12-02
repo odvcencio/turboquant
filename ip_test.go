@@ -355,40 +355,38 @@ func TestIPHadamardParityToDense(t *testing.T) {
 }
 
 func TestScoreUpperBoundIsProvenUpperBound(t *testing.T) {
-	dim := 128
 	rng := rand.New(rand.NewSource(7))
 	// IP bit widths whose MSE stage (bitWidth-1) lands on an MSE-LUT width
-	// (1/2/4/8): 2->1, 3->2, 5->4. MSE stage 8 would need IP bit width 9, which
-	// validateIPBitWidth rejects (IP bit width is 2-8), so it is unreachable via
-	// IPQuantizer. For all reachable LUT widths prunable must be true and the
-	// bound must never undercut the true prepared score.
-	for _, ipBitWidth := range []int{2, 3, 5} {
-		mseStage := ipBitWidth - 1
-		q := NewIPHadamardWithSeed(dim, ipBitWidth, int64(1000+ipBitWidth))
-		y := randomUnitVector(dim, rng)
-		pq := q.PrepareQuery(y)
+	// (1/2/3/4): 2->1, 3->2, 4->3, 5->4. MSE stage 8 would need IP bit width 9,
+	// which validateIPBitWidth rejects (IP bit width is 1-8), so it is
+	// unreachable via IPQuantizer. For all reachable LUT widths prunable must be
+	// true and the bound must never undercut the true prepared score.
+	for _, dim := range []int{128, 130, 131} {
+		for _, ipBitWidth := range []int{2, 3, 4, 5} {
+			mseStage := ipBitWidth - 1
+			q := NewIPHadamardWithSeed(dim, ipBitWidth, int64(1000+ipBitWidth+dim))
+			y := randomUnitVector(dim, rng)
+			pq := q.PrepareQuery(y)
 
-		// Vary residual norms by scaling corpus vectors over a wide range.
-		for trial := 0; trial < 64; trial++ {
-			scale := float32(0.01 + rng.Float64()*9.99)
-			x := randomUnitVector(dim, rng)
-			for i := range x {
-				x[i] *= scale
-			}
-			qx := q.Quantize(x)
+			// Vary residual norms by scaling corpus vectors over a wide range.
+			for trial := 0; trial < 64; trial++ {
+				scale := float32(0.01 + rng.Float64()*9.99)
+				x := randomUnitVector(dim, rng)
+				for i := range x {
+					x[i] *= scale
+				}
+				qx := q.Quantize(x)
 
-			score := q.InnerProductPrepared(qx, pq)
-			bound, prunable := pq.ScoreUpperBound(qx.Norm, qx.ResNorm)
-			if !prunable {
-				t.Fatalf("ipBitWidth=%d (MSE stage %d): prunable=false, want true", ipBitWidth, mseStage)
-			}
-			// Allow a tiny float32 slack: bound and score accumulate the same
-			// terms in different order, so equality at the aligned extreme can
-			// differ by ~ULP. A violation beyond that falsifies the proof.
-			slack := float32(1e-4) * (absF32(bound) + 1)
-			if score > bound+slack {
-				t.Fatalf("ipBitWidth=%d trial=%d: score %.6f exceeds bound %.6f (resNorm=%.4f)",
-					ipBitWidth, trial, score, bound, qx.ResNorm)
+				score := q.InnerProductPrepared(qx, pq)
+				bound, prunable := pq.ScoreUpperBound(qx.Norm, qx.ResNorm)
+				if !prunable {
+					t.Fatalf("dim=%d ipBitWidth=%d (MSE stage %d): prunable=false, want true", dim, ipBitWidth, mseStage)
+				}
+				slack := float32(1e-4) * (absF32(bound) + 1)
+				if score > bound+slack {
+					t.Fatalf("dim=%d ipBitWidth=%d trial=%d: score %.6f exceeds bound %.6f (resNorm=%.4f)",
+						dim, ipBitWidth, trial, score, bound, qx.ResNorm)
+				}
 			}
 		}
 	}
@@ -397,9 +395,9 @@ func TestScoreUpperBoundIsProvenUpperBound(t *testing.T) {
 func TestScoreUpperBoundNonLUTWidthNotPrunable(t *testing.T) {
 	dim := 128
 	rng := rand.New(rand.NewSource(11))
-	// IP bit widths whose MSE stage (bitWidth-1) is 3/5/6/7 have no MSE LUT:
-	// 4->3, 6->5, 7->6, 8->7. ScoreUpperBound must report prunable=false.
-	for _, ipBitWidth := range []int{4, 6, 7, 8} {
+	// IP bit widths whose MSE stage (bitWidth-1) is 5/6/7 have no MSE LUT:
+	// 6->5, 7->6, 8->7. ScoreUpperBound must report prunable=false.
+	for _, ipBitWidth := range []int{6, 7, 8} {
 		mseStage := ipBitWidth - 1
 		q := NewIPHadamardWithSeed(dim, ipBitWidth, int64(2000+ipBitWidth))
 		y := randomUnitVector(dim, rng)

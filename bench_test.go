@@ -245,6 +245,212 @@ func BenchmarkIPHadamardPrepareQueryTo384_2bit(b *testing.B) {
 	}
 }
 
+func BenchmarkIPHadamardPreparedQueryTrusted384_4bit(b *testing.B) {
+	q := NewIPHadamardWithSeed(384, 4, 42)
+	rng := rand.New(rand.NewSource(99))
+	x := randomUnitVector(384, rng)
+	y := randomUnitVector(384, rng)
+	qx := q.Quantize(x)
+	pq := q.PrepareQuery(y)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		q.InnerProductPreparedTrusted(qx, pq)
+	}
+}
+
+func BenchmarkIPHadamardQuantizeTo384_4bit(b *testing.B) {
+	q := NewIPHadamardWithSeed(384, 4, 42)
+	x := randomUnitVector(384, rand.New(rand.NewSource(99)))
+	qx := AllocIPQuantized(q.Dim(), q.BitWidth())
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		q.QuantizeTo(&qx, x)
+	}
+}
+
+func BenchmarkIPHadamardPrepareQueryTo384_4bit(b *testing.B) {
+	q := NewIPHadamardWithSeed(384, 4, 42)
+	y := randomUnitVector(384, rand.New(rand.NewSource(99)))
+	pq := q.AllocPreparedQuery()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		q.PrepareQueryTo(&pq, y)
+	}
+}
+
+func BenchmarkIPHadamardCorpusScan10K_384_4bit_Serial(b *testing.B) {
+	const count = 10000
+	q := NewIPHadamardWithSeed(384, 4, 42)
+	rng := rand.New(rand.NewSource(99))
+	corpus := make([]IPQuantized, count)
+	for i := range corpus {
+		corpus[i] = q.Quantize(randomUnitVector(384, rng))
+	}
+	y := randomUnitVector(384, rng)
+	pq := q.PrepareQuery(y)
+	scores := make([]float32, count)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		for j := range corpus {
+			scores[j] = q.InnerProductPreparedTrusted(corpus[j], pq)
+		}
+	}
+}
+
+func BenchmarkIPHadamardCorpusScan10K_384_4bit_Parallel(b *testing.B) {
+	const count = 10000
+	q := NewIPHadamardWithSeed(384, 4, 42)
+	rng := rand.New(rand.NewSource(99))
+	corpus := make([]IPQuantized, count)
+	for i := range corpus {
+		corpus[i] = q.Quantize(randomUnitVector(384, rng))
+	}
+	y := randomUnitVector(384, rng)
+	pq := q.PrepareQuery(y)
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		var sink float32
+		for pb.Next() {
+			for j := range corpus {
+				sink += q.InnerProductPreparedTrusted(corpus[j], pq)
+			}
+		}
+		_ = sink
+	})
+}
+
+func BenchmarkFastScanCorpus10K_384_4bit_Serial(b *testing.B) {
+	const count = 10000
+	q := NewIPHadamardWithSeed(384, 4, 42)
+	rng := rand.New(rand.NewSource(99))
+	vecs := make([]IPQuantized, count)
+	for i := range vecs {
+		vecs[i] = q.Quantize(randomUnitVector(384, rng))
+	}
+	corpus := q.NewFastScanCorpus(vecs)
+	y := randomUnitVector(384, rng)
+	fq := q.PrepareFastScanQuery(y)
+	scores := make([]float32, count)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		corpus.ScorePreparedTo(scores, fq)
+	}
+}
+
+func BenchmarkFastScanCorpus10K_384_4bit_Parallel(b *testing.B) {
+	const count = 10000
+	q := NewIPHadamardWithSeed(384, 4, 42)
+	rng := rand.New(rand.NewSource(99))
+	vecs := make([]IPQuantized, count)
+	for i := range vecs {
+		vecs[i] = q.Quantize(randomUnitVector(384, rng))
+	}
+	corpus := q.NewFastScanCorpus(vecs)
+	y := randomUnitVector(384, rng)
+	fq := q.PrepareFastScanQuery(y)
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		scores := make([]float32, count)
+		for pb.Next() {
+			corpus.ScorePreparedTo(scores, fq)
+		}
+	})
+}
+
+func BenchmarkIPSRHTQuantizeTo384_4bit(b *testing.B) {
+	q := NewIPSRHTWithSeed(384, 4, 42)
+	x := randomUnitVector(384, rand.New(rand.NewSource(99)))
+	qx := AllocIPQuantized(q.Dim(), q.BitWidth())
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		q.QuantizeTo(&qx, x)
+	}
+}
+
+func BenchmarkIPSRHTPrepareQueryTo384_4bit(b *testing.B) {
+	q := NewIPSRHTWithSeed(384, 4, 42)
+	y := randomUnitVector(384, rand.New(rand.NewSource(99)))
+	pq := q.AllocPreparedQuery()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		q.PrepareQueryTo(&pq, y)
+	}
+}
+
+func BenchmarkIPSRHTPrepareFastScanQueryTo384_4bit(b *testing.B) {
+	q := NewIPSRHTWithSeed(384, 4, 42)
+	y := randomUnitVector(384, rand.New(rand.NewSource(99)))
+	fq := q.AllocFastScanQuery()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		q.PrepareFastScanQueryTo(&fq, y)
+	}
+}
+
+func BenchmarkNewIPHadamard384_4bit(b *testing.B) {
+	for i := 0; i < b.N; i++ {
+		NewIPHadamardWithSeed(384, 4, int64(i))
+	}
+}
+
+func BenchmarkNewIPSRHT384_4bit(b *testing.B) {
+	for i := 0; i < b.N; i++ {
+		NewIPSRHTWithSeed(384, 4, int64(i))
+	}
+}
+
+func BenchmarkMatryoshkaB0Scan10K_64of384_4422(b *testing.B) {
+	const count = 10000
+	spec := MatryoshkaSpec{BandDims: []int{64, 64, 128, 128}, BandBits: []int{4, 4, 2, 2}}
+	q := NewMatryoshkaIPWithSeed(spec, 42)
+	rng := rand.New(rand.NewSource(99))
+	corpus := NewMatryoshkaCorpusCap(q, count)
+	for i := 0; i < count; i++ {
+		corpus.AppendVec(randomUnitVector(384, rng))
+	}
+	mpq := q.PrepareQuery(randomUnitVector(384, rng))
+	scores := make([]float32, count)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		corpus.ScorePrefixTo(scores, mpq, 1)
+	}
+}
+
+func BenchmarkMatryoshkaTwoStageTopK10K_384_4422(b *testing.B) {
+	const count = 10000
+	spec := MatryoshkaSpec{BandDims: []int{64, 64, 128, 128}, BandBits: []int{4, 4, 2, 2}}
+	q := NewMatryoshkaIPWithSeed(spec, 42)
+	rng := rand.New(rand.NewSource(99))
+	corpus := NewMatryoshkaCorpusCap(q, count)
+	for i := 0; i < count; i++ {
+		corpus.AppendVec(randomUnitVector(384, rng))
+	}
+	mpq := q.PrepareQuery(randomUnitVector(384, rng))
+	idx := make([]uint32, 10)
+	scores := make([]float32, 10)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		corpus.TopKTo(idx, scores, mpq, 64)
+	}
+}
+
+func BenchmarkMatryoshkaFullFastScan10K_384_4422(b *testing.B) {
+	const count = 10000
+	spec := MatryoshkaSpec{BandDims: []int{64, 64, 128, 128}, BandBits: []int{4, 4, 2, 2}}
+	q := NewMatryoshkaIPWithSeed(spec, 42)
+	rng := rand.New(rand.NewSource(99))
+	corpus := NewMatryoshkaCorpusCap(q, count)
+	for i := 0; i < count; i++ {
+		corpus.AppendVec(randomUnitVector(384, rng))
+	}
+	mpq := q.PrepareQuery(randomUnitVector(384, rng))
+	scores := make([]float32, count)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		corpus.ScorePrefixTo(scores, mpq, 4)
+	}
+}
+
 func TestQuantizerConcurrency(t *testing.T) {
 	q := NewWithSeed(128, 2, 42)
 	rng := rand.New(rand.NewSource(99))

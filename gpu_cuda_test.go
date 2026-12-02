@@ -47,6 +47,33 @@ func TestCUDAPreparedScorerMatchesCPU(t *testing.T) {
 	}
 }
 
+func TestCUDAPreparedScorer4BitMatchesCPU(t *testing.T) {
+	for _, dim := range []int{64, 66, 67, 130, 384} {
+		q := NewIPHadamardWithSeed(dim, 4, 42)
+		rng := newTestRNG()
+		corpus := make([]IPQuantized, 32)
+		for i := range corpus {
+			corpus[i] = q.Quantize(randomUnitVector(dim, rng))
+		}
+		scorer, err := q.NewGPUPreparedScorer(corpus)
+		if err != nil {
+			t.Fatalf("dim=%d NewGPUPreparedScorer: %v", dim, err)
+		}
+		query := q.PrepareQuery(randomUnitVector(dim, rng))
+		gpuScores, err := scorer.ScorePreparedQuery(query)
+		_ = scorer.Close()
+		if err != nil {
+			t.Fatalf("dim=%d ScorePreparedQuery: %v", dim, err)
+		}
+		for i := range corpus {
+			want := q.InnerProductPreparedTrusted(corpus[i], query)
+			if !closeFloat32(want, gpuScores[i], 1e-5) {
+				t.Fatalf("dim=%d score[%d] = %v want %v", dim, i, gpuScores[i], want)
+			}
+		}
+	}
+}
+
 func TestCUDAUploadedPreparedBatchMatchesCPU(t *testing.T) {
 	q := NewIPHadamardWithSeed(64, 3, 42)
 	rng := newTestRNG()
